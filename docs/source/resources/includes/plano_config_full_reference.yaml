@@ -22,6 +22,13 @@ model_providers:
   - model: openai/gpt-4o
     access_key: $OPENAI_API_KEY
     default: true
+    # retry_policy: when this model answers with one of on_status_codes, send the
+    # same request to each fallback model in turn (each tried once). Same-provider
+    # retries with backoff are set by the listener's max_retries.
+    retry_policy:
+      fallback_models:
+        - anthropic/claude-sonnet-4-0
+      on_status_codes: [429, 500, 502, 503, 504] # default
 
   - model: openai/gpt-4o-mini
     access_key: $OPENAI_API_KEY

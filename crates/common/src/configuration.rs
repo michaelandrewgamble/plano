@@ -775,6 +775,38 @@ pub struct LlmProvider {
     pub internal: Option<bool>,
     pub passthrough_auth: Option<bool>,
     pub headers: Option<HashMap<String, String>>,
+    pub retry_policy: Option<RetryPolicy>,
+}
+
+/// Status codes that move a request on to the next fallback model when
+/// `retry_policy.on_status_codes` is not set.
+pub const DEFAULT_FALLBACK_STATUS_CODES: [u16; 5] = [429, 500, 502, 503, 504];
+
+/// What to do when a model provider answers with an error.
+///
+/// Same-provider retries with backoff are handled by Envoy (the model
+/// listener's `max_retries`). This policy covers what happens after those:
+/// sending the request to a different model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetryPolicy {
+    /// Models to try, in order, when this model answers with one of
+    /// `on_status_codes`. Each entry names a configured model provider
+    /// (for example `anthropic/claude-sonnet-4-5`). Each is tried once.
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+    /// Upstream status codes that trigger a fallback. Defaults to
+    /// 429, 500, 502, 503 and 504.
+    pub on_status_codes: Option<Vec<u16>>,
+}
+
+impl RetryPolicy {
+    /// True when `status` should move the request on to a fallback model.
+    pub fn should_fall_back(&self, status: u16) -> bool {
+        match &self.on_status_codes {
+            Some(codes) => codes.contains(&status),
+            None => DEFAULT_FALLBACK_STATUS_CODES.contains(&status),
+        }
+    }
 }
 
 pub trait IntoModels {
@@ -819,6 +851,7 @@ impl Default for LlmProvider {
             internal: None,
             passthrough_auth: None,
             headers: None,
+            retry_policy: None,
         }
     }
 }
@@ -936,8 +969,8 @@ mod test {
 
     use super::{
         EffectivePromptCaching, EffectiveRoutingBudget, IntoModels, LlmProvider, LlmProviderType,
-        PromptCaching, Routing, RoutingBudget, DEFAULT_CACHE_READ_DISCOUNT,
-        DEFAULT_MIN_PREFIX_TOKENS,
+        PromptCaching, RetryPolicy, Routing, RoutingBudget, DEFAULT_CACHE_READ_DISCOUNT,
+        DEFAULT_FALLBACK_STATUS_CODES, DEFAULT_MIN_PREFIX_TOKENS,
     };
     use crate::api::open_ai::ToolType;
 
@@ -1093,6 +1126,47 @@ mod test {
         let model_ids: Vec<String> = models.data.iter().map(|m| m.id.clone()).collect();
         assert!(model_ids.contains(&"openai-gpt4".to_string()));
         assert!(!model_ids.contains(&"plano-orchestrator".to_string()));
+    }
+
+    #[test]
+    fn test_retry_policy_deserializes_with_default_status_codes() {
+        let provider: LlmProvider = serde_yaml::from_str(
+            "name: openai/gpt-4o\nmodel: gpt-4o\nprovider_interface: openai\nretry_policy:\n  fallback_models:\n    - anthropic/claude-sonnet-4-5\n    - groq/llama-3.3-70b\n",
+        )
+        .unwrap();
+        let policy = provider.retry_policy.expect("retry_policy should parse");
+        assert_eq!(
+            policy.fallback_models,
+            vec!["anthropic/claude-sonnet-4-5", "groq/llama-3.3-70b"]
+        );
+        for status in DEFAULT_FALLBACK_STATUS_CODES {
+            assert!(policy.should_fall_back(status), "{status} should fall back");
+        }
+        for status in [200, 400, 401, 404, 501] {
+            assert!(
+                !policy.should_fall_back(status),
+                "{status} should not fall back"
+            );
+        }
+    }
+
+    #[test]
+    fn test_retry_policy_custom_status_codes() {
+        let policy = RetryPolicy {
+            fallback_models: vec!["openai/gpt-4o-mini".to_string()],
+            on_status_codes: Some(vec![429]),
+        };
+        assert!(policy.should_fall_back(429));
+        assert!(!policy.should_fall_back(503));
+    }
+
+    #[test]
+    fn test_provider_without_retry_policy() {
+        let provider: LlmProvider = serde_yaml::from_str(
+            "name: openai/gpt-4o\nmodel: gpt-4o\nprovider_interface: openai\n",
+        )
+        .unwrap();
+        assert!(provider.retry_policy.is_none());
     }
 
     #[test]

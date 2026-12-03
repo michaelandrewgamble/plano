@@ -996,6 +996,51 @@ The ``passthrough_auth`` option enables this behavior:
       -H "Content-Type: application/json" \
       -d '{"model": "gpt-4o", "messages": [{"role": "user", "content": "Hello"}]}'
 
+.. _retry_policy:
+
+Fallback Models
+~~~~~~~~~~~~~~~
+
+A model provider can name other models to try when it answers with an error. Add a ``retry_policy`` with ``fallback_models``:
+
+.. code-block:: yaml
+
+    listeners:
+      - name: llm
+        type: model
+        port: 12000
+        max_retries: 2  # optional: first retry the same provider, with backoff
+
+    model_providers:
+      - model: openai/gpt-4o
+        access_key: $OPENAI_API_KEY
+        default: true
+        retry_policy:
+          fallback_models:
+            - anthropic/claude-sonnet-4-5
+            - groq/llama-3.3-70b-versatile
+          on_status_codes: [429, 500, 502, 503, 504]  # the default
+
+      - model: anthropic/claude-sonnet-4-5
+        access_key: $ANTHROPIC_API_KEY
+
+      - model: groq/llama-3.3-70b-versatile
+        access_key: $GROQ_API_KEY
+
+**How it works:**
+
+1. The request goes to the routed model. If the listener sets ``max_retries``, Envoy first retries that same provider with backoff.
+2. If the model still answers with one of ``on_status_codes``, Plano sends the same request to the next model in ``fallback_models``, which translates it for that provider.
+3. Each fallback model is tried once, in order. The first answer with any other status goes back to the client. If every model fails, the client gets the last error.
+
+**Important Notes:**
+
+- Each entry in ``fallback_models`` must be a configured model provider, or a model under a configured ``provider/*`` wildcard. The CLI checks this when it renders the config.
+- Fallback happens before any of the response reaches the client, because the upstream status arrives before the body. A stream that fails part-way is not retried.
+- Client errors such as 400 and 401 are not retried unless you list them in ``on_status_codes``.
+- A fallback answer doesn't update model affinity for the session, so the next turn tries the routed model again.
+- The fallback list belongs to the model that was routed to. The fallback models' own ``retry_policy`` is not followed, so there are no chains or loops.
+
 Model Selection Guidelines
 --------------------------
 

@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use common::configuration::{FilterPipeline, ModelAlias};
+use common::configuration::{FilterPipeline, ModelAlias, RetryPolicy};
 use common::consts::{
     ARCH_IS_STREAMING_HEADER, ARCH_PROVIDER_HINT_HEADER, MODEL_AFFINITY_HEADER, PLANO_CACHE_HEADER,
     PLANO_PREFIX_HASH_HEADER,
@@ -42,7 +42,7 @@ use crate::streaming::{
 };
 use crate::tracing::{
     collect_custom_trace_attributes, llm as tracing_llm, operation_component,
-    plano as tracing_plano, set_service_name,
+    plano as tracing_plano, routing as tracing_routing, set_service_name,
 };
 use model_selection::router_chat_get_upstream_model;
 
@@ -540,6 +540,14 @@ async fn llm_chat_inner(
         }
     }
 
+    // Fallback models for the model that will answer, if its provider has a retry policy.
+    let retry_policy = state
+        .llm_providers
+        .read()
+        .await
+        .get(&resolved_model)
+        .and_then(|provider| provider.retry_policy.clone());
+
     // --- Phase 4: Forward to upstream and stream back ---
     send_upstream(
         &state.http_client,
@@ -558,6 +566,7 @@ async fn llm_chat_inner(
         request_id,
         &state.filter_pipeline,
         session_update_ctx,
+        retry_policy.as_ref(),
     )
     .await
 }
@@ -836,6 +845,7 @@ async fn send_upstream(
     request_id: String,
     filter_pipeline: &Arc<FilterPipeline>,
     session_update_ctx: Option<SessionUpdateCtx>,
+    retry_policy: Option<&RetryPolicy>,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
     let span_name = if model_from_request == resolved_model {
         format!("POST {} {}", request_path, resolved_model)
@@ -856,9 +866,6 @@ async fn send_upstream(
         "Routing to upstream"
     );
 
-    if let Ok(val) = header::HeaderValue::from_str(resolved_model) {
-        request_headers.insert(ARCH_PROVIDER_HINT_HEADER, val);
-    }
     request_headers.insert(
         header::HeaderName::from_static(ARCH_IS_STREAMING_HEADER),
         header::HeaderValue::from_static(if is_streaming_request {
@@ -877,36 +884,58 @@ async fn send_upstream(
 
     let request_start_time = std::time::Instant::now();
 
-    // Labels for LLM upstream metrics. We prefer `resolved_model` (post-routing)
-    // and derive the provider from its `provider/model` prefix. This matches the
-    // same model id the cost/latency router keys off.
-    let (metric_provider_raw, metric_model_raw) = bs_metrics::split_provider_model(resolved_model);
-    let metric_provider = metric_provider_raw.to_string();
-    let metric_model = metric_model_raw.to_string();
-
-    let llm_response = match http_client
-        .post(upstream_url)
-        .headers(request_headers.clone())
-        .body(body)
-        .send()
-        .await
+    // Try the routed model first, then each fallback model in turn while the
+    // upstream answers with a status the retry policy falls back on. The status
+    // arrives before any of the body, so nothing has reached the client yet.
+    // Same-provider retries (with backoff) already happened in Envoy.
+    let llm_response;
+    let candidates = upstream_candidates(resolved_model, retry_policy);
+    let answered_model = match send_with_fallback(
+        http_client,
+        upstream_url,
+        request_headers,
+        &body,
+        &candidates,
+        retry_policy,
+    )
+    .await
     {
-        Ok(res) => res,
-        Err(err) => {
-            let err_class = bs_metrics::llm_error_class_from_reqwest(&err);
-            bs_metrics::record_llm_upstream(
-                &metric_provider,
-                &metric_model,
-                0,
-                err_class,
-                request_start_time.elapsed(),
-            );
-            let err_msg = format!("Failed to send request: {}", err);
+        Ok((res, answered_model)) => {
+            llm_response = res;
+            answered_model
+        }
+        Err(err_msg) => {
             let mut internal_error = Response::new(full(err_msg));
             *internal_error.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
             return Ok(internal_error);
         }
     };
+    let used_fallback = answered_model != resolved_model;
+    if used_fallback {
+        info!(
+            routed_model = %resolved_model,
+            answered_model = %answered_model,
+            "answered by fallback model"
+        );
+        get_active_span(|span| {
+            span.set_attribute(opentelemetry::KeyValue::new(
+                tracing_routing::IS_FALLBACK,
+                true,
+            ));
+            span.set_attribute(opentelemetry::KeyValue::new(
+                tracing_llm::MODEL_NAME,
+                answered_model.clone(),
+            ));
+        });
+    }
+    let resolved_model = answered_model.as_str();
+
+    // Labels for LLM upstream metrics. We prefer `resolved_model` (post-routing,
+    // and post-fallback) and derive the provider from its `provider/model`
+    // prefix. This matches the same model id the cost/latency router keys off.
+    let (metric_provider_raw, metric_model_raw) = bs_metrics::split_provider_model(resolved_model);
+    let metric_provider = metric_provider_raw.to_string();
+    let metric_model = metric_model_raw.to_string();
 
     // Propagate upstream headers and status
     let response_headers = llm_response.headers().clone();
@@ -964,7 +993,9 @@ async fn send_upstream(
     });
     // Only refresh the session binding for successful responses — errors carry no
     // usage block and shouldn't reset the warmth clock.
-    if upstream_status.is_success() {
+    // A fallback answer doesn't re-pin the session: the next turn tries the
+    // routed model again.
+    if upstream_status.is_success() && !used_fallback {
         if let Some(update_ctx) = session_update_ctx {
             base_processor = base_processor.with_session_update(update_ctx);
         }
@@ -1050,6 +1081,88 @@ pub(crate) fn resolve_model_alias(
     model_from_request.to_string()
 }
 
+/// Sends the request to each candidate model in turn (by provider hint) until
+/// one answers with a status the retry policy doesn't fall back on, or the
+/// candidates run out. Returns the response and the model that gave it.
+/// A request that can't be sent at all is an error and isn't retried here:
+/// brightstaff only talks to the local Envoy listener, which turns upstream
+/// connection failures into 5xx statuses.
+async fn send_with_fallback(
+    http_client: &reqwest::Client,
+    upstream_url: &str,
+    request_headers: &mut hyper::HeaderMap,
+    body: &bytes::Bytes,
+    candidates: &[String],
+    retry_policy: Option<&RetryPolicy>,
+) -> Result<(reqwest::Response, String), String> {
+    let mut attempt = 0;
+    loop {
+        let model = candidates[attempt].as_str();
+        if let Ok(val) = header::HeaderValue::from_str(model) {
+            request_headers.insert(ARCH_PROVIDER_HINT_HEADER, val);
+        }
+        let attempt_start_time = std::time::Instant::now();
+        let (attempt_provider, attempt_model) = bs_metrics::split_provider_model(model);
+
+        let res = match http_client
+            .post(upstream_url)
+            .headers(request_headers.clone())
+            .body(body.clone())
+            .send()
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                bs_metrics::record_llm_upstream(
+                    attempt_provider,
+                    attempt_model,
+                    0,
+                    bs_metrics::llm_error_class_from_reqwest(&err),
+                    attempt_start_time.elapsed(),
+                );
+                return Err(format!("Failed to send request: {}", err));
+            }
+        };
+
+        let status = res.status().as_u16();
+        match candidates.get(attempt + 1) {
+            Some(next_model) if retry_policy.is_some_and(|p| p.should_fall_back(status)) => {
+                bs_metrics::record_llm_upstream(
+                    attempt_provider,
+                    attempt_model,
+                    status,
+                    metric_labels::LLM_ERR_NONE,
+                    attempt_start_time.elapsed(),
+                );
+                warn!(
+                    model = %model,
+                    status = status,
+                    next_model = %next_model,
+                    "upstream error, trying fallback model"
+                );
+                attempt += 1;
+            }
+            _ => return Ok((res, model.to_string())),
+        }
+    }
+}
+
+/// The models to try for one request, in order: the routed model, then each
+/// of its retry policy's fallback models. Repeats of the routed model or of an
+/// earlier fallback are skipped, so each model is tried at most once.
+fn upstream_candidates(resolved_model: &str, retry_policy: Option<&RetryPolicy>) -> Vec<String> {
+    let mut candidates = vec![resolved_model.to_string()];
+    if let Some(policy) = retry_policy {
+        for model in &policy.fallback_models {
+            let model = model.trim();
+            if !model.is_empty() && !candidates.iter().any(|c| c == model) {
+                candidates.push(model.to_string());
+            }
+        }
+    }
+    candidates
+}
+
 /// Calculates the upstream path for the provider based on the model name.
 async fn get_upstream_path(
     llm_providers: &Arc<RwLock<LlmProviders>>,
@@ -1102,8 +1215,12 @@ async fn get_provider_info(
 
 #[cfg(test)]
 mod tests {
-    use super::{get_provider_info, get_upstream_path};
-    use common::configuration::{LlmProvider, LlmProviderType};
+    use super::{
+        get_provider_info, get_upstream_path, send_with_fallback, upstream_candidates,
+        ARCH_PROVIDER_HINT_HEADER,
+    };
+    use bytes::Bytes;
+    use common::configuration::{LlmProvider, LlmProviderType, RetryPolicy};
     use common::llm_providers::LlmProviders;
     use hermesllm::apis::OpenAIApi;
     use hermesllm::clients::SupportedAPIsFromClient;
@@ -1198,5 +1315,198 @@ mod tests {
             );
         assert_eq!(fail_path, "/v1/chat/completions");
         assert_ne!(success_path, fail_path);
+    }
+
+    fn policy(fallbacks: &[&str], codes: Option<Vec<u16>>) -> RetryPolicy {
+        RetryPolicy {
+            fallback_models: fallbacks.iter().map(|m| m.to_string()).collect(),
+            on_status_codes: codes,
+        }
+    }
+
+    #[test]
+    fn test_upstream_candidates_without_policy() {
+        assert_eq!(
+            upstream_candidates("openai/gpt-4o", None),
+            vec!["openai/gpt-4o"]
+        );
+    }
+
+    #[test]
+    fn test_upstream_candidates_skips_repeats_and_blanks() {
+        let policy = policy(
+            &[
+                "anthropic/claude-sonnet-4-5",
+                "openai/gpt-4o",
+                " ",
+                "anthropic/claude-sonnet-4-5",
+            ],
+            None,
+        );
+        assert_eq!(
+            upstream_candidates("openai/gpt-4o", Some(&policy)),
+            vec!["openai/gpt-4o", "anthropic/claude-sonnet-4-5"]
+        );
+    }
+
+    async fn mock_model(
+        server: &mut mockito::ServerGuard,
+        model: &str,
+        status: usize,
+        body: &str,
+        hits: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("POST", "/v1/chat/completions")
+            .match_header(ARCH_PROVIDER_HINT_HEADER, model)
+            .with_status(status)
+            .with_body(body)
+            .expect(hits)
+            .create_async()
+            .await
+    }
+
+    async fn send(
+        server: &mockito::ServerGuard,
+        candidates: &[&str],
+        retry_policy: Option<&RetryPolicy>,
+    ) -> (u16, String, String) {
+        let candidates: Vec<String> = candidates.iter().map(|m| m.to_string()).collect();
+        let mut headers = hyper::HeaderMap::new();
+        let (res, model) = send_with_fallback(
+            &reqwest::Client::new(),
+            &format!("{}/v1/chat/completions", server.url()),
+            &mut headers,
+            &Bytes::from_static(b"{}"),
+            &candidates,
+            retry_policy,
+        )
+        .await
+        .expect("request should be sent");
+        let status = res.status().as_u16();
+        (status, model, res.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_falls_back_on_429_to_next_model() {
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_model(&mut server, "openai/gpt-4o", 429, "slow down", 1).await;
+        let second = mock_model(&mut server, "anthropic/claude-sonnet-4-5", 200, "ok", 1).await;
+        let policy = policy(&["anthropic/claude-sonnet-4-5"], None);
+
+        let (status, model, body) = send(
+            &server,
+            &["openai/gpt-4o", "anthropic/claude-sonnet-4-5"],
+            Some(&policy),
+        )
+        .await;
+
+        assert_eq!(
+            (status, model.as_str(), body.as_str()),
+            (200, "anthropic/claude-sonnet-4-5", "ok")
+        );
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_walks_the_list_on_5xx_and_returns_last_error() {
+        let mut server = mockito::Server::new_async().await;
+        let a = mock_model(&mut server, "openai/gpt-4o", 503, "a down", 1).await;
+        let b = mock_model(&mut server, "groq/llama-3.3-70b", 502, "b down", 1).await;
+        let c = mock_model(&mut server, "mistral/mistral-large", 500, "c down", 1).await;
+        let policy = policy(&["groq/llama-3.3-70b", "mistral/mistral-large"], None);
+
+        let (status, model, body) = send(
+            &server,
+            &[
+                "openai/gpt-4o",
+                "groq/llama-3.3-70b",
+                "mistral/mistral-large",
+            ],
+            Some(&policy),
+        )
+        .await;
+
+        assert_eq!(
+            (status, model.as_str(), body.as_str()),
+            (500, "mistral/mistral-large", "c down")
+        );
+        a.assert_async().await;
+        b.assert_async().await;
+        c.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_no_fallback_on_client_error() {
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_model(&mut server, "openai/gpt-4o", 400, "bad request", 1).await;
+        let second = mock_model(&mut server, "anthropic/claude-sonnet-4-5", 200, "ok", 0).await;
+        let policy = policy(&["anthropic/claude-sonnet-4-5"], None);
+
+        let (status, model, _) = send(
+            &server,
+            &["openai/gpt-4o", "anthropic/claude-sonnet-4-5"],
+            Some(&policy),
+        )
+        .await;
+
+        assert_eq!((status, model.as_str()), (400, "openai/gpt-4o"));
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_custom_status_codes_limit_fallback() {
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_model(&mut server, "openai/gpt-4o", 503, "down", 1).await;
+        let second = mock_model(&mut server, "anthropic/claude-sonnet-4-5", 200, "ok", 0).await;
+        let policy = policy(&["anthropic/claude-sonnet-4-5"], Some(vec![429]));
+
+        let (status, model, _) = send(
+            &server,
+            &["openai/gpt-4o", "anthropic/claude-sonnet-4-5"],
+            Some(&policy),
+        )
+        .await;
+
+        assert_eq!((status, model.as_str()), (503, "openai/gpt-4o"));
+        first.assert_async().await;
+        second.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_no_policy_sends_once() {
+        let mut server = mockito::Server::new_async().await;
+        let first = mock_model(&mut server, "openai/gpt-4o", 429, "slow down", 1).await;
+
+        let (status, model, _) = send(&server, &["openai/gpt-4o"], None).await;
+
+        assert_eq!((status, model.as_str()), (429, "openai/gpt-4o"));
+        first.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_fallback_resends_the_same_body() {
+        let mut server = mockito::Server::new_async().await;
+        let _first = mock_model(&mut server, "openai/gpt-4o", 429, "", 1).await;
+        let second = server
+            .mock("POST", "/v1/chat/completions")
+            .match_header(ARCH_PROVIDER_HINT_HEADER, "anthropic/claude-sonnet-4-5")
+            .match_body("{}")
+            .with_status(200)
+            .expect(1)
+            .create_async()
+            .await;
+        let policy = policy(&["anthropic/claude-sonnet-4-5"], None);
+
+        send(
+            &server,
+            &["openai/gpt-4o", "anthropic/claude-sonnet-4-5"],
+            Some(&policy),
+        )
+        .await;
+
+        second.assert_async().await;
     }
 }

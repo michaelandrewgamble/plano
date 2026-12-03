@@ -199,6 +199,27 @@ def _version_tuple(version_string):
     return tuple(out)
 
 
+def validate_fallback_models(model_providers):
+    """Check that every retry_policy.fallback_models entry names a configured
+    model provider (or a model under a configured provider/* wildcard)."""
+    names = {mp.get("name") for mp in model_providers}
+    wildcard_prefixes = {
+        name[: -len("/*")] for name in names if name and name.endswith("/*")
+    }
+    for model_provider in model_providers:
+        retry_policy = model_provider.get("retry_policy") or {}
+        for fallback in retry_policy.get("fallback_models", []):
+            if fallback == model_provider.get("name"):
+                raise Exception(
+                    f"Model provider '{fallback}' lists itself in retry_policy.fallback_models"
+                )
+            prefix = fallback.split("/", 1)[0] if "/" in fallback else None
+            if fallback not in names and prefix not in wildcard_prefixes:
+                raise Exception(
+                    f"Fallback model '{fallback}' in retry_policy of model provider '{model_provider.get('name')}' is not a configured model provider"
+                )
+
+
 def validate_and_render_schema():
     ENVOY_CONFIG_TEMPLATE_FILE = os.getenv(
         "ENVOY_CONFIG_TEMPLATE_FILE", "envoy.template.yaml"
@@ -538,6 +559,8 @@ def validate_and_render_schema():
                 if cluster_name not in llms_with_endpoint_cluster_names:
                     llms_with_endpoint.append(model_provider)
                     llms_with_endpoint_cluster_names.add(cluster_name)
+
+    validate_fallback_models(updated_model_providers)
 
     overrides_config = config_yaml.get("overrides", {})
     # Build lookup of model names (already prefix-stripped by config processing)

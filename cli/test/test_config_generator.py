@@ -433,6 +433,95 @@ tracing:
 
 """,
     },
+    {
+        "id": "retry_policy_fallback_models",
+        "expected_error": None,
+        "plano_config": """
+version: v0.4.0
+
+listeners:
+  - name: llm
+    type: model
+    port: 12000
+
+model_providers:
+  - model: openai/gpt-4o
+    access_key: $OPENAI_API_KEY
+    default: true
+    retry_policy:
+      fallback_models:
+        - anthropic/claude-sonnet-4-5
+      on_status_codes: [429, 503]
+  - model: anthropic/claude-sonnet-4-5
+    access_key: $ANTHROPIC_API_KEY
+
+""",
+    },
+    {
+        "id": "retry_policy_fallback_under_wildcard",
+        "expected_error": None,
+        "plano_config": """
+version: v0.4.0
+
+listeners:
+  - name: llm
+    type: model
+    port: 12000
+
+model_providers:
+  - model: openai/gpt-4o
+    access_key: $OPENAI_API_KEY
+    default: true
+    retry_policy:
+      fallback_models:
+        - anthropic/claude-sonnet-4-5
+  - model: anthropic/*
+    access_key: $ANTHROPIC_API_KEY
+
+""",
+    },
+    {
+        "id": "retry_policy_unknown_fallback_model",
+        "expected_error": "is not a configured model provider",
+        "plano_config": """
+version: v0.4.0
+
+listeners:
+  - name: llm
+    type: model
+    port: 12000
+
+model_providers:
+  - model: openai/gpt-4o
+    access_key: $OPENAI_API_KEY
+    default: true
+    retry_policy:
+      fallback_models:
+        - anthropic/claude-sonnet-4-5
+
+""",
+    },
+    {
+        "id": "retry_policy_fallback_to_itself",
+        "expected_error": "lists itself",
+        "plano_config": """
+version: v0.4.0
+
+listeners:
+  - name: llm
+    type: model
+    port: 12000
+
+model_providers:
+  - model: openai/gpt-4o
+    access_key: $OPENAI_API_KEY
+    default: true
+    retry_policy:
+      fallback_models:
+        - openai/gpt-4o
+
+""",
+    },
 ]
 
 

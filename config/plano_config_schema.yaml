@@ -207,6 +207,23 @@ properties:
           additionalProperties:
             type: string
           description: "Additional headers to send with upstream requests (e.g., ChatGPT-Account-Id, originator)."
+        retry_policy:
+          type: object
+          description: "What to do when this model answers with an error. Same-provider retries with backoff are set by the model listener's max_retries; this policy then sends the request on to other models."
+          properties:
+            fallback_models:
+              type: array
+              description: "Models to try, in order, when this model answers with one of on_status_codes. Each must be a configured model provider, and each is tried once."
+              items:
+                type: string
+            on_status_codes:
+              type: array
+              description: "Upstream status codes that move the request to the next fallback model. Defaults to 429, 500, 502, 503 and 504."
+              items:
+                type: integer
+          additionalProperties: false
+          required:
+            - fallback_models
         routing_preferences:
           type: array
           description: "[DEPRECATED] Inline routing_preferences under a model_provider are auto-migrated to the top-level routing_preferences list by the config generator. New configs should declare routing_preferences at the top level with an explicit models: [...] list. See docs/routing-api.md."
@@ -266,6 +283,23 @@ properties:
           additionalProperties:
             type: string
           description: "Additional headers to send with upstream requests (e.g., ChatGPT-Account-Id, originator)."
+        retry_policy:
+          type: object
+          description: "What to do when this model answers with an error. Same-provider retries with backoff are set by the model listener's max_retries; this policy then sends the request on to other models."
+          properties:
+            fallback_models:
+              type: array
+              description: "Models to try, in order, when this model answers with one of on_status_codes. Each must be a configured model provider, and each is tried once."
+              items:
+                type: string
+            on_status_codes:
+              type: array
+              description: "Upstream status codes that move the request to the next fallback model. Defaults to 429, 500, 502, 503 and 504."
+              items:
+                type: integer
+          additionalProperties: false
+          required:
+            - fallback_models
         routing_preferences:
           type: array
           description: "[DEPRECATED] Inline routing_preferences under an llm_provider are auto-migrated to the top-level routing_preferences list by the config generator. New configs should declare routing_preferences at the top level with an explicit models: [...] list. See docs/routing-api.md."
